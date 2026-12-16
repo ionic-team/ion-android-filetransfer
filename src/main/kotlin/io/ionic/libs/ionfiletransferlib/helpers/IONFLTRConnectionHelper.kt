@@ -1,8 +1,11 @@
 package io.ionic.libs.ionfiletransferlib.helpers
 
+import android.webkit.CookieManager
 import io.ionic.libs.ionfiletransferlib.model.IONFLTRException
 import io.ionic.libs.ionfiletransferlib.model.IONFLTRTransferHttpOptions
+import java.net.CookieHandler
 import java.net.HttpURLConnection
+import java.net.ProtocolException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 
@@ -44,30 +47,73 @@ fun HttpURLConnection.assertSuccessHttpResponse() {
 }
 
 /**
- * Helper class for setting up HTTP connections with proper configuration.
+ * Reads and writes the WebView's cookies.
  */
-internal class IONFLTRConnectionHelper {
+internal interface IONFLTRWebViewCookies {
+    fun get(url: String): String?
+    fun set(url: String, setCookieHeader: String)
+}
+
+private object IONFLTRAndroidWebViewCookies : IONFLTRWebViewCookies {
+    // CookieManager.getInstance() throws when no WebView is available; the transfer then goes without cookies.
+    override fun get(url: String): String? =
+        runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.takeIf { it.isNotEmpty() }
+
+    override fun set(url: String, setCookieHeader: String) {
+        runCatching { CookieManager.getInstance().setCookie(url, setCookieHeader) }
+    }
+}
+
+/**
+ * Helper class for setting up HTTP connections with proper configuration.
+ *
+ * @param webViewCookies the WebView's cookies, or null when a [CookieHandler] already handles cookies
+ * for [HttpURLConnection] (Capacitor's CapacitorCookies installs one, unless it's disabled).
+ */
+internal class IONFLTRConnectionHelper(
+    private val webViewCookies: () -> IONFLTRWebViewCookies? = {
+        if (CookieHandler.getDefault() == null) IONFLTRAndroidWebViewCookies else null
+    }
+) {
+    companion object {
+        // Same limit as HttpURLConnection
+        private const val MAX_FOLLOW_UPS = 20
+        private val BODY_HEADERS = setOf("content-type", "content-length", "transfer-encoding")
+    }
+
     /**
      * Sets up the HTTP connection with the provided options.
      */
-    fun setupConnection(urlString: String, httpOptions: IONFLTRTransferHttpOptions): HttpURLConnection {
+    fun setupConnection(
+        urlString: String,
+        httpOptions: IONFLTRTransferHttpOptions,
+        method: String = httpOptions.method,
+        headers: Map<String, String> = httpOptions.headers
+    ): HttpURLConnection {
         val url = URL(urlString)
         val connection = url.openConnection() as HttpURLConnection
 
         // Set method
-        connection.requestMethod = httpOptions.method
+        connection.requestMethod = method
 
         // Set timeouts
         connection.connectTimeout = httpOptions.connectTimeout
         connection.readTimeout = httpOptions.readTimeout
 
         // Set headers
-        httpOptions.headers.forEach { (key, value) ->
+        headers.forEach { (key, value) ->
             connection.setRequestProperty(key, value)
         }
 
-        // Set redirect handling
-        connection.instanceFollowRedirects = !httpOptions.disableRedirects
+        // Send the WebView's cookies for this URL, unless the caller set its own Cookie header
+        val cookies = webViewCookies()
+        if (cookies != null && headers.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+            cookies.get(urlString)?.let { connection.setRequestProperty("Cookie", it) }
+        }
+
+        // Set redirect handling. When we send the WebView's cookies, followRedirects follows them instead,
+        // because HttpURLConnection would send this request's Cookie header to every redirect target.
+        connection.instanceFollowRedirects = !httpOptions.disableRedirects && cookies == null
 
         // Set SSL factory if provided
         if (httpOptions.sslSocketFactory != null && connection is javax.net.ssl.HttpsURLConnection) {
@@ -105,11 +151,66 @@ internal class IONFLTRConnectionHelper {
             // for HTTP requests that aren't for multipart/form-data, params will be written in the request body.
             if (!useMultipartFormData(httpOptions) || useChunkedMode) {
                 val separator = if (urlString.contains("?")) "&" else "?"
-                val newUrl = URL("$urlString$separator$paramString")
-                return newUrl.openConnection() as HttpURLConnection
+                return setupConnection("$urlString$separator$paramString", httpOptions)
             }
         }
         return connection
+    }
+
+    /**
+     * When we send the WebView's cookies (see [setupConnection]), keeps the cookies each response sets
+     * in the WebView and follows redirects, so each request carries the cookies of its own URL.
+     * Follows the same rules as HttpURLConnection.
+     *
+     * @return the connection to read the response from; the ones before it are disconnected
+     */
+    fun followRedirects(connection: HttpURLConnection, httpOptions: IONFLTRTransferHttpOptions): HttpURLConnection {
+        val cookies = webViewCookies() ?: return connection
+        var current = connection
+        try {
+            repeat(MAX_FOLLOW_UPS + 1) {
+                current.headerFields
+                    .filterKeys { it.equals("Set-Cookie", ignoreCase = true) }
+                    .values.flatten()
+                    .forEach { cookies.set(current.url.toString(), it) }
+
+                if (httpOptions.disableRedirects) return current
+                val next = followUp(current, httpOptions) ?: return current
+                current.disconnect()
+                current = next
+            }
+            throw ProtocolException("Too many follow-up requests: ${MAX_FOLLOW_UPS + 1}")
+        } catch (e: Exception) {
+            current.disconnect()
+            throw e
+        }
+    }
+
+    /**
+     * @return the connection for the redirect in [response], or null if there is none to follow
+     */
+    private fun followUp(response: HttpURLConnection, httpOptions: IONFLTRTransferHttpOptions): HttpURLConnection? {
+        val method = response.requestMethod
+        val bodyless = method == "GET" || method == "HEAD"
+        when (response.responseCode) {
+            307, 308 -> if (!bodyless) return null
+            300, 301, 302, 303 -> Unit
+            else -> return null
+        }
+        val location = response.getHeaderField("Location") ?: return null
+        val url = runCatching { URL(response.url, location) }.getOrNull() ?: return null
+        // No switching between http and https, nor to other protocols
+        if (url.protocol != response.url.protocol) return null
+
+        val sameServer = url.host.equals(response.url.host, ignoreCase = true) &&
+                (url.port.takeIf { it != -1 } ?: url.defaultPort) ==
+                (response.url.port.takeIf { it != -1 } ?: response.url.defaultPort)
+        val headers = httpOptions.headers.filterKeys { key ->
+            (bodyless || key.lowercase() !in BODY_HEADERS) &&
+                    (sameServer || !key.equals("Authorization", ignoreCase = true))
+        }
+        // Redirects don't resend the request body
+        return setupConnection(url.toString(), httpOptions, if (bodyless) method else "GET", headers)
     }
 
     /**
