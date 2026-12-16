@@ -56,7 +56,8 @@ class IONFLTRController internal constructor(
     fun downloadFile(options: IONFLTRDownloadOptions): Flow<IONFLTRTransferResult> = flow {
         runCatchingIONFLTRExceptions {
             // Prepare for download
-            val (targetFile, connection) = prepareForDownload(options)
+            val (targetFile, firstConnection) = prepareForDownload(options)
+            val connection = connectionHelper.followRedirects(firstConnection, options.httpOptions)
 
             connection.use { conn ->
                 // Execute the download and handle response
@@ -108,7 +109,9 @@ class IONFLTRController internal constructor(
                 }
 
                 // Process the response
-                processUploadResponse(conn, totalBytesWritten, emit = { emit(it) })
+                connectionHelper.followRedirects(conn, options.httpOptions).use { response ->
+                    processUploadResponse(response, totalBytesWritten, emit = { emit(it) })
+                }
             }
         }.getOrThrow()
     }.flowOn(Dispatchers.IO)
