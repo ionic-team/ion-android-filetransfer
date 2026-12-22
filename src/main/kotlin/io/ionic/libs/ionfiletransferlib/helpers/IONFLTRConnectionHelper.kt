@@ -79,6 +79,8 @@ internal class IONFLTRConnectionHelper(
         // Same limit as HttpURLConnection
         private const val MAX_FOLLOW_UPS = 20
         private val BODY_HEADERS = setOf("content-type", "content-length", "transfer-encoding")
+        // Not sent to another server; it gets the WebView's cookies for its own URL instead
+        private val SAME_SERVER_HEADERS = setOf("authorization", "cookie")
     }
 
     /**
@@ -207,7 +209,7 @@ internal class IONFLTRConnectionHelper(
                 (response.url.port.takeIf { it != -1 } ?: response.url.defaultPort)
         val headers = httpOptions.headers.filterKeys { key ->
             (bodyless || key.lowercase() !in BODY_HEADERS) &&
-                    (sameServer || !key.equals("Authorization", ignoreCase = true))
+                    (sameServer || key.lowercase() !in SAME_SERVER_HEADERS)
         }
         // Redirects don't resend the request body
         return setupConnection(url.toString(), httpOptions, if (bodyless) method else "GET", headers)

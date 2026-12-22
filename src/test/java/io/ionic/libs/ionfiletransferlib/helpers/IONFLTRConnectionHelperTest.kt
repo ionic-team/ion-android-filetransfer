@@ -89,6 +89,19 @@ class IONFLTRConnectionHelperTest {
     }
 
     @Test
+    fun `doesn't send the caller's Cookie header to another server on redirect`() {
+        val helper = IONFLTRConnectionHelper { FakeWebViewCookies(mapOf(url(other, "/") to "b=2")) }
+        val options = get(headers = mapOf("Cookie" to "mine=1"))
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", url(other, "/file")))
+        other.enqueue(MockResponse())
+
+        helper.followRedirects(helper.setupConnection(url(server, "/file"), options), options).use { it.responseCode }
+
+        assertEquals("mine=1", server.takeRequest().getHeader("Cookie"))
+        assertEquals("b=2", other.takeRequest().getHeader("Cookie"))
+    }
+
+    @Test
     fun `follows a 302 after a POST with a GET`() {
         val helper = IONFLTRConnectionHelper { FakeWebViewCookies(emptyMap()) }
         val options = IONFLTRTransferHttpOptions("POST", headers = mapOf("Content-Type" to "text/plain"))
