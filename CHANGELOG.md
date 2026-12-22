@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- Fix: Send the WebView's cookies with uploads and downloads, and keep the cookies their responses set, when no `CookieHandler` is installed (for example, with Capacitor's `CapacitorCookies` disabled). Redirects are then followed by the library, so each request carries the cookies of its own URL.
+- Fix: Keep the method, headers, timeouts, redirect setting and SSL socket factory when `params` are added to the URL.
+
 ## 2.0.0
 
 ### 2026-10-30
